@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"os/exec"
+	"runtime"
 	
 	"charm.land/bubbles/v2/progress"
 	"charm.land/bubbles/v2/viewport"
@@ -75,6 +77,24 @@ var (
 	helpStyle = lipgloss.NewStyle().
 			Foreground(lipgloss.Color("#64748B")).
 			Italic(true)
+
+	selectedRowStyle = lipgloss.NewStyle().
+		Bold(true).
+		Foreground(lipgloss.Color("#FFFFFF"))
+
+	linkStyle = lipgloss.NewStyle().
+		Bold(true).
+		Underline(true).
+		Foreground(lipgloss.Color("#22D3EE"))
+
+	selectedLinkStyle = lipgloss.NewStyle().
+		Bold(true).
+		Underline(true).
+		Foreground(lipgloss.Color("#4ADE80"))
+
+	cursorStyle = lipgloss.NewStyle().
+		Bold(true).
+		Foreground(lipgloss.Color("#4ADE80"))
 )
 
 type scanProgressMsg struct {
@@ -100,6 +120,9 @@ type scanModel struct {
 	total int
 
 	finished bool
+
+	// Selected result row.
+	cursor int
 }
 
 func newScanModel(total int) scanModel {
@@ -441,6 +464,7 @@ func main() {
 	sortResults(results)
 
 	printFinalResults(results)
+
 }
 
 
@@ -734,11 +758,21 @@ func (m scanModel) Update(
 			msg.result,
 		)
 
+		// During scanning, always follow the newest device.
+		if !m.finished {
+			m.cursor = len(m.results) - 1
+		}
+
 		m.viewport.SetContent(
-			formatScanResults(m.results),
+			formatScanResults(
+				m.results,
+				m.cursor,
+			),
 		)
 
-		m.viewport.GotoBottom()
+		if !m.finished {
+			m.viewport.GotoBottom()
+		}
 
 		return m, nil
 
@@ -760,6 +794,19 @@ func (m scanModel) Update(
 	case scanDoneMsg:
 		m.finished = true
 
+		if len(m.results) > 0 {
+			m.cursor = 0
+		}
+
+		m.viewport.SetContent(
+			formatScanResults(
+				m.results,
+				m.cursor,
+			),
+		)
+
+		m.viewport.GotoTop()
+
 		return m, nil
 
 	case scanTickMsg:
@@ -769,8 +816,103 @@ func (m scanModel) Update(
 
 	case tea.KeyPressMsg:
 		switch msg.String() {
-		case "q", "ctrl+c", "esc":
+
+		case "ctrl+c", "esc":
 			return m, tea.Quit
+
+		case "q":
+			return m, tea.Quit
+
+		case "up":
+			if !m.finished || m.cursor <= 0 {
+				break
+			}
+
+			m.cursor--
+
+			m.viewport.SetContent(
+				formatScanResults(
+					m.results,
+					m.cursor,
+				),
+			)
+
+			// Keep the selected row visible.
+			// Moving up: scroll toward the top.
+			m.viewport.GotoTop()
+
+		case "down":
+			if !m.finished ||
+				m.cursor >= len(m.results)-1 {
+				break
+			}
+
+			m.cursor++
+
+			m.viewport.SetContent(
+				formatScanResults(
+					m.results,
+					m.cursor,
+				),
+			)
+
+			// Moving down: scroll toward the bottom.
+			m.viewport.GotoBottom()
+
+		case "home":
+			if !m.finished || len(m.results) == 0 {
+				break
+			}
+
+			m.cursor = 0
+
+			m.viewport.SetContent(
+				formatScanResults(
+					m.results,
+					m.cursor,
+				),
+			)
+
+			m.viewport.GotoTop()
+
+		case "end":
+			if !m.finished || len(m.results) == 0 {
+				break
+			}
+
+			m.cursor = len(m.results) - 1
+
+			m.viewport.SetContent(
+				formatScanResults(
+					m.results,
+					m.cursor,
+				),
+			)
+
+			m.viewport.GotoBottom()
+
+		case "enter":
+			if !m.finished ||
+				len(m.results) == 0 {
+				break
+			}
+
+			url := resultURL(
+				m.results[m.cursor],
+			)
+
+			if url == "" {
+				break
+			}
+
+			if err := openInBrowser(url); err != nil {
+				fmt.Println(
+					errorStyle.Render(
+						"Could not open browser: " +
+							err.Error(),
+					),
+				)
+			}
 		}
 	}
 
@@ -794,7 +936,8 @@ func (m scanModel) View() tea.View {
 	if m.finished {
 		status = completeStyle.Render(
 			fmt.Sprintf(
-				"✓ Scan complete — %d / %d addresses",
+				"✓ Scan complete — %d devices found • %d / %d addresses",
+				len(m.results),
 				m.done,
 				m.total,
 			),
@@ -820,10 +963,17 @@ func (m scanModel) View() tea.View {
 		"◈ VLAN HTTP/HTTPS DEVICE SCANNER",
 	)
 
-	help := helpStyle.Render(
-		"↑/↓ scroll • PgUp/PgDn page • Home/End • q quit",
-	)
+	var help string
 
+	if m.finished {
+		help = helpStyle.Render(
+			"↑/↓ select device • Enter open in browser • PgUp/PgDn • q quit",
+		)
+	} else {
+		help = helpStyle.Render(
+			"Scanning... • ↑/↓ scroll • PgUp/PgDn • q stop",
+		)
+	}
 	results := resultPanelStyle.Render(
 		m.viewport.View(),
 	)
@@ -1348,6 +1498,7 @@ func parseIPv4Network(addr net.Addr) (net.IP, *net.IPNet) {
 
 func formatScanResults(
 	results []Result,
+	cursor int,
 ) string {
 	if len(results) == 0 {
 		return dimStyle.Render(
@@ -1357,14 +1508,26 @@ func formatScanResults(
 
 	var b strings.Builder
 
-	for _, r := range results {
+	for i, r := range results {
 		vlan := "?"
 
 		if r.VLANKnown {
 			vlan = strconv.Itoa(r.VLAN)
 		}
 
-		b.WriteString(
+		selected := i == cursor
+
+		cursorText := "  "
+
+		if selected {
+			cursorText = cursorStyle.Render("> ")
+		}
+
+		row := strings.Builder{}
+
+		row.WriteString(cursorText)
+
+		row.WriteString(
 			vlanStyle.Render(
 				fmt.Sprintf(
 					"VLAN %-4s",
@@ -1373,9 +1536,9 @@ func formatScanResults(
 			),
 		)
 
-		b.WriteString("  ")
+		row.WriteString("  ")
 
-		b.WriteString(
+		row.WriteString(
 			ipStyle.Render(
 				fmt.Sprintf(
 					"%-15s",
@@ -1384,53 +1547,97 @@ func formatScanResults(
 			),
 		)
 
-		if len(r.HTTPPorts) > 0 {
-			b.WriteString(" ")
+		// --------------------------------------------------------
+		// HTTP
+		// --------------------------------------------------------
 
-			b.WriteString(
+		if len(r.HTTPPorts) > 0 {
+			row.WriteString(" ")
+
+			row.WriteString(
 				httpStyle.Render("HTTP:"),
 			)
 
 			for _, port := range r.HTTPPorts {
-				b.WriteString(
-					httpStyle.Render(
-						fmt.Sprintf(
-							" %d",
-							port,
-						),
-					),
+				url := fmt.Sprintf(
+					"http://%s:%d",
+					r.IP,
+					port,
 				)
+
+				if selected {
+					row.WriteString(" ")
+
+					row.WriteString(
+						selectedLinkStyle.Render(
+							fmt.Sprintf(
+								"[ %s ]",
+								url,
+							),
+						),
+					)
+				} else {
+					row.WriteString(" ")
+
+					row.WriteString(
+						linkStyle.Render(url),
+					)
+				}
 			}
 		}
 
-		if len(r.HTTPSPorts) > 0 {
-			b.WriteString(" ")
+		// --------------------------------------------------------
+		// HTTPS
+		// --------------------------------------------------------
 
-			b.WriteString(
+		if len(r.HTTPSPorts) > 0 {
+			row.WriteString(" ")
+
+			row.WriteString(
 				httpsStyle.Render("HTTPS:"),
 			)
 
 			for _, port := range r.HTTPSPorts {
-				b.WriteString(
-					httpsStyle.Render(
-						fmt.Sprintf(
-							" %d",
-							port,
-						),
-					),
+				url := fmt.Sprintf(
+					"https://%s:%d",
+					r.IP,
+					port,
 				)
+
+				if selected {
+					row.WriteString(" ")
+
+					row.WriteString(
+						selectedLinkStyle.Render(
+							fmt.Sprintf(
+								"[ %s ]",
+								url,
+							),
+						),
+					)
+				} else {
+					row.WriteString(" ")
+
+					row.WriteString(
+						linkStyle.Render(url),
+					)
+				}
 			}
 		}
 
-		if len(r.Services) > 0 {
-			b.WriteString(" ")
+		// --------------------------------------------------------
+		// OTHER SERVICES
+		// --------------------------------------------------------
 
-			b.WriteString(
+		if len(r.Services) > 0 {
+			row.WriteString(" ")
+
+			row.WriteString(
 				serviceStyle.Render("SERVICES:"),
 			)
 
 			for _, service := range r.Services {
-				b.WriteString(
+				row.WriteString(
 					serviceStyle.Render(
 						fmt.Sprintf(
 							" %s:%d",
@@ -1440,6 +1647,16 @@ func formatScanResults(
 					),
 				)
 			}
+		}
+
+		if selected {
+			b.WriteString(
+				selectedRowStyle.Render(
+					row.String(),
+				),
+			)
+		} else {
+			b.WriteString(row.String())
 		}
 
 		b.WriteByte('\n')
@@ -1587,6 +1804,54 @@ func probe(client *http.Client, url string) bool {
 	return true
 }
 
+func resultURL(r Result) string {
+	if len(r.HTTPPorts) > 0 {
+		return fmt.Sprintf(
+			"http://%s:%d",
+			r.IP,
+			r.HTTPPorts[0],
+		)
+	}
+
+	if len(r.HTTPSPorts) > 0 {
+		return fmt.Sprintf(
+			"https://%s:%d",
+			r.IP,
+			r.HTTPSPorts[0],
+		)
+	}
+
+	return ""
+}
+
+func openInBrowser(url string) error {
+	if url == "" {
+		return fmt.Errorf("no browser URL available")
+	}
+
+	switch runtime.GOOS {
+	case "windows":
+		return exec.Command(
+			"cmd",
+			"/c",
+			"start",
+			"",
+			url,
+		).Start()
+
+	case "darwin":
+		return exec.Command(
+			"open",
+			url,
+		).Start()
+
+	default:
+		return exec.Command(
+			"xdg-open",
+			url,
+		).Start()
+	}
+}
 
 func serviceLink(
 	ip string,
