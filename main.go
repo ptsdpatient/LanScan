@@ -13,7 +13,6 @@ import (
 	"os/exec"
 	"runtime"
 	
-	"charm.land/bubbles/v2/progress"
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	huh "charm.land/huh/v2"
@@ -114,31 +113,29 @@ type scanModel struct {
 	results []Result
 
 	viewport viewport.Model
-	progress progress.Model
 
 	done  int
 	total int
 
 	finished bool
 
-	// Selected result row.
 	cursor int
+
+	width  int
+	height int
 }
 
 func newScanModel(total int) scanModel {
 	vp := viewport.New(
-		viewport.WithWidth(110),
-		viewport.WithHeight(18),
-	)
-
-	p := progress.New(
-		progress.WithWidth(60),
+		viewport.WithWidth(80),
+		viewport.WithHeight(10),
 	)
 
 	return scanModel{
 		viewport: vp,
-		progress: p,
 		total:    total,
+		width:    80,
+		height:   10,
 	}
 }
 
@@ -733,6 +730,60 @@ func selectVLANs(
 	return selected, nil
 }
 
+
+func resultBlockHeight(r Result) int {
+	return 3
+}
+
+func resultStartLine(results []Result, index int) int {
+	return index * 3
+}
+
+func updateViewportContent(m *scanModel) {
+	content := formatScanResults(
+		m.results,
+		m.cursor,
+		m.width,
+	)
+
+	m.viewport.SetContent(content)
+}
+
+func keepCursorVisible(m *scanModel) {
+	if len(m.results) == 0 {
+		return
+	}
+
+	cursorLine := resultStartLine(
+		m.results,
+		m.cursor,
+	)
+
+	blockHeight := resultBlockHeight(
+		m.results[m.cursor],
+	)
+
+	top := m.viewport.YOffset()
+	bottom := top + m.viewport.Height()
+
+	if cursorLine < top {
+		m.viewport.SetYOffset(cursorLine)
+		return
+	}
+
+	if cursorLine+blockHeight > bottom {
+		newOffset := cursorLine + blockHeight - m.viewport.Height()
+
+		if newOffset < 0 {
+			newOffset = 0
+		}
+
+		m.viewport.SetYOffset(newOffset)
+	}
+}
+
+
+
 func (m scanModel) Update(
 	msg tea.Msg,
 ) (tea.Model, tea.Cmd) {
@@ -740,17 +791,16 @@ func (m scanModel) Update(
 	switch msg := msg.(type) {
 
 	case tea.WindowSizeMsg:
-		m.viewport.SetWidth(
-			msg.Width - 4,
-		)
+		m.width = maxInt(20, msg.Width-4)
+		m.height = maxInt(5, msg.Height-10)
 
-		m.viewport.SetHeight(
-			maxInt(5, msg.Height-10),
-		)
+		m.viewport.SetWidth(m.width)
+		m.viewport.SetHeight(m.height)
 
-		m.progress.SetWidth(
-			maxInt(20, msg.Width-20),
-		)
+		updateViewportContent(&m)
+		keepCursorVisible(&m)
+
+		return m, nil
 
 	case scanResultMsg:
 		m.results = append(
@@ -758,20 +808,16 @@ func (m scanModel) Update(
 			msg.result,
 		)
 
-		// During scanning, always follow the newest device.
 		if !m.finished {
 			m.cursor = len(m.results) - 1
 		}
 
-		m.viewport.SetContent(
-			formatScanResults(
-				m.results,
-				m.cursor,
-			),
-		)
+		updateViewportContent(&m)
 
 		if !m.finished {
 			m.viewport.GotoBottom()
+		} else {
+			keepCursorVisible(&m)
 		}
 
 		return m, nil
@@ -779,17 +825,7 @@ func (m scanModel) Update(
 	case scanProgressMsg:
 		m.done = msg.done
 		m.total = msg.total
-
-		if m.total > 0 {
-			percent := float64(m.done) /
-				float64(m.total)
-
-			cmd := m.progress.SetPercent(
-				percent,
-			)
-
-			return m, cmd
-		}
+		return m, nil
 
 	case scanDoneMsg:
 		m.finished = true
@@ -798,13 +834,7 @@ func (m scanModel) Update(
 			m.cursor = 0
 		}
 
-		m.viewport.SetContent(
-			formatScanResults(
-				m.results,
-				m.cursor,
-			),
-		)
-
+		updateViewportContent(&m)
 		m.viewport.GotoTop()
 
 		return m, nil
@@ -817,47 +847,36 @@ func (m scanModel) Update(
 	case tea.KeyPressMsg:
 		switch msg.String() {
 
-		case "ctrl+c", "esc":
-			return m, tea.Quit
-
-		case "q":
+		case "ctrl+c", "esc", "q":
 			return m, tea.Quit
 
 		case "up":
-			if !m.finished || m.cursor <= 0 {
+			if !m.finished || len(m.results) == 0 {
 				break
 			}
 
-			m.cursor--
+			if m.cursor > 0 {
+				m.cursor--
 
-			m.viewport.SetContent(
-				formatScanResults(
-					m.results,
-					m.cursor,
-				),
-			)
+				updateViewportContent(&m)
+				keepCursorVisible(&m)
+			}
 
-			// Keep the selected row visible.
-			// Moving up: scroll toward the top.
-			m.viewport.GotoTop()
+			return m, nil
 
 		case "down":
-			if !m.finished ||
-				m.cursor >= len(m.results)-1 {
+			if !m.finished || len(m.results) == 0 {
 				break
 			}
 
-			m.cursor++
+			if m.cursor < len(m.results)-1 {
+				m.cursor++
 
-			m.viewport.SetContent(
-				formatScanResults(
-					m.results,
-					m.cursor,
-				),
-			)
+				updateViewportContent(&m)
+				keepCursorVisible(&m)
+			}
 
-			// Moving down: scroll toward the bottom.
-			m.viewport.GotoBottom()
+			return m, nil
 
 		case "home":
 			if !m.finished || len(m.results) == 0 {
@@ -866,14 +885,10 @@ func (m scanModel) Update(
 
 			m.cursor = 0
 
-			m.viewport.SetContent(
-				formatScanResults(
-					m.results,
-					m.cursor,
-				),
-			)
-
+			updateViewportContent(&m)
 			m.viewport.GotoTop()
+
+			return m, nil
 
 		case "end":
 			if !m.finished || len(m.results) == 0 {
@@ -882,14 +897,32 @@ func (m scanModel) Update(
 
 			m.cursor = len(m.results) - 1
 
-			m.viewport.SetContent(
-				formatScanResults(
-					m.results,
-					m.cursor,
-				),
-			)
-
+			updateViewportContent(&m)
 			m.viewport.GotoBottom()
+
+			return m, nil
+
+		// case "pgup":
+		// 	if !m.finished {
+		// 		break
+		// 	}
+
+		// 	m.viewport.LineUp(
+		// 		maxInt(1, m.viewport.Height()-2),
+		// 	)
+
+		// 	return m, nil
+
+		// case "pgdown":
+		// 	if !m.finished {
+		// 		break
+		// 	}
+
+		// 	m.viewport.LineDown(
+		// 		maxInt(1, m.viewport.Height()-2),
+		// 	)
+
+		// 	return m, nil
 
 		case "enter":
 			if !m.finished ||
@@ -908,11 +941,13 @@ func (m scanModel) Update(
 			if err := openInBrowser(url); err != nil {
 				fmt.Println(
 					errorStyle.Render(
-						"Could not open browser: " +
+						"Could not open browser: "+
 							err.Error(),
 					),
 				)
 			}
+
+			return m, nil
 		}
 	}
 
@@ -921,6 +956,40 @@ func (m scanModel) Update(
 	m.viewport, cmd = m.viewport.Update(msg)
 
 	return m, cmd
+}
+
+func renderProgressBar(done, total, width int) string {
+	if width < 10 {
+		width = 10
+	}
+
+	percent := 0.0
+
+	if total > 0 {
+		percent = float64(done) / float64(total)
+	}
+
+	if percent < 0 {
+		percent = 0
+	}
+
+	if percent > 1 {
+		percent = 1
+	}
+
+	filled := int(percent * float64(width))
+
+	if filled > width {
+		filled = width
+	}
+
+	empty := width - filled
+
+	return progressLabelStyle.Render(
+		strings.Repeat("█", filled),
+	) + dimStyle.Render(
+		strings.Repeat("░", empty),
+	)
 }
 
 func (m scanModel) View() tea.View {
@@ -945,7 +1014,7 @@ func (m scanModel) View() tea.View {
 	} else {
 		status = statusStyle.Render(
 			fmt.Sprintf(
-				"Scanning  %d / %d addresses",
+				"Scanning %d / %d addresses",
 				m.done,
 				m.total,
 			),
@@ -967,22 +1036,40 @@ func (m scanModel) View() tea.View {
 
 	if m.finished {
 		help = helpStyle.Render(
-			"↑/↓ select device • Enter open in browser • PgUp/PgDn • q quit",
+			"↑/↓ select • PgUp/PgDn scroll • Home/End jump • Enter open • q quit",
 		)
 	} else {
 		help = helpStyle.Render(
-			"Scanning... • ↑/↓ scroll • PgUp/PgDn • q stop",
+			"Scanning... • q stop",
 		)
 	}
+
 	results := resultPanelStyle.Render(
 		m.viewport.View(),
+	)
+
+
+	barWidth := m.width - 10
+
+	if barWidth > 60 {
+		barWidth = 60
+	}
+
+	if barWidth < 10 {
+		barWidth = 10
+	}
+
+	progressBar := renderProgressBar(
+		m.done,
+		m.total,
+		barWidth,
 	)
 
 	content := strings.Join(
 		[]string{
 			header,
 			status + "  " + percentage,
-			m.progress.View(),
+			progressBar,
 			"",
 			results,
 			"",
@@ -1499,23 +1586,22 @@ func parseIPv4Network(addr net.Addr) (net.IP, *net.IPNet) {
 func formatScanResults(
 	results []Result,
 	cursor int,
+	width int,
 ) string {
 	if len(results) == 0 {
-		return dimStyle.Render(
-			"Waiting for devices...",
-		)
+		return dimStyle.Render("Waiting for devices...")
 	}
 
 	var b strings.Builder
 
 	for i, r := range results {
+		selected := i == cursor
+
 		vlan := "?"
 
 		if r.VLANKnown {
 			vlan = strconv.Itoa(r.VLAN)
 		}
-
-		selected := i == cursor
 
 		cursorText := "  "
 
@@ -1523,140 +1609,41 @@ func formatScanResults(
 			cursorText = cursorStyle.Render("> ")
 		}
 
-		row := strings.Builder{}
-
-		row.WriteString(cursorText)
-
-		row.WriteString(
+		b.WriteString(cursorText)
+		b.WriteString(
 			vlanStyle.Render(
-				fmt.Sprintf(
-					"VLAN %-4s",
-					vlan,
-				),
+				fmt.Sprintf("VLAN %s", vlan),
 			),
 		)
-
-		row.WriteString("  ")
-
-		row.WriteString(
-			ipStyle.Render(
-				fmt.Sprintf(
-					"%-15s",
-					r.IP,
-				),
-			),
+		b.WriteString(" ")
+		b.WriteString(
+			ipStyle.Render(r.IP),
 		)
+		b.WriteByte('\n')
 
-		// --------------------------------------------------------
-		// HTTP
-		// --------------------------------------------------------
+		var ports []string
 
-		if len(r.HTTPPorts) > 0 {
-			row.WriteString(" ")
-
-			row.WriteString(
-				httpStyle.Render("HTTP:"),
+		for _, service := range r.Services {
+			ports = append(
+				ports,
+				strconv.Itoa(service.Port),
 			)
-
-			for _, port := range r.HTTPPorts {
-				url := fmt.Sprintf(
-					"http://%s:%d",
-					r.IP,
-					port,
-				)
-
-				if selected {
-					row.WriteString(" ")
-
-					row.WriteString(
-						selectedLinkStyle.Render(
-							fmt.Sprintf(
-								"[ %s ]",
-								url,
-							),
-						),
-					)
-				} else {
-					row.WriteString(" ")
-
-					row.WriteString(
-						linkStyle.Render(url),
-					)
-				}
-			}
 		}
 
-		// --------------------------------------------------------
-		// HTTPS
-		// --------------------------------------------------------
+		if len(ports) > 0 {
+			portText := strings.Join(ports, ", ")
 
-		if len(r.HTTPSPorts) > 0 {
-			row.WriteString(" ")
-
-			row.WriteString(
-				httpsStyle.Render("HTTPS:"),
-			)
-
-			for _, port := range r.HTTPSPorts {
-				url := fmt.Sprintf(
-					"https://%s:%d",
-					r.IP,
-					port,
+			if selected {
+				b.WriteString(
+					"  " + selectedRowStyle.Render(portText),
 				)
-
-				if selected {
-					row.WriteString(" ")
-
-					row.WriteString(
-						selectedLinkStyle.Render(
-							fmt.Sprintf(
-								"[ %s ]",
-								url,
-							),
-						),
-					)
-				} else {
-					row.WriteString(" ")
-
-					row.WriteString(
-						linkStyle.Render(url),
-					)
-				}
-			}
-		}
-
-		// --------------------------------------------------------
-		// OTHER SERVICES
-		// --------------------------------------------------------
-
-		if len(r.Services) > 0 {
-			row.WriteString(" ")
-
-			row.WriteString(
-				serviceStyle.Render("SERVICES:"),
-			)
-
-			for _, service := range r.Services {
-				row.WriteString(
-					serviceStyle.Render(
-						fmt.Sprintf(
-							" %s:%d",
-							service.Name,
-							service.Port,
-						),
-					),
+			} else {
+				b.WriteString(
+					"  " + dimStyle.Render(portText),
 				)
 			}
-		}
 
-		if selected {
-			b.WriteString(
-				selectedRowStyle.Render(
-					row.String(),
-				),
-			)
-		} else {
-			b.WriteString(row.String())
+			b.WriteByte('\n')
 		}
 
 		b.WriteByte('\n')
