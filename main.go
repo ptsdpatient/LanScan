@@ -207,6 +207,7 @@ var tcpPorts = []ServicePort{
 	{Port: 445, Name: "SMB"},
 	{Port: 554, Name: "RTSP"},
 	{Port: 631, Name: "IPP"},
+	{Port: 1935, Name:"RTMP"},
 	{Port: 8000, Name: "Hikvision"},
 	{Port: 8001, Name: "CCTV"},
 	{Port: 8080, Name: "HTTP-alt", PortIsHTTP: true},
