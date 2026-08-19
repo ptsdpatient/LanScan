@@ -249,7 +249,6 @@ type Result struct {
 var httpClient = &http.Client{
 	Timeout: requestTimeout,
 	CheckRedirect: func(req *http.Request, via []*http.Request) error {
-		// We only care whether the service responds.
 		return http.ErrUseLastResponse
 	},
 }
@@ -261,7 +260,6 @@ var httpsClient = &http.Client{
 	},
 	Transport: &http.Transport{
 		TLSClientConfig: &tls.Config{
-			// CCTV/NVR devices frequently use self-signed certificates.
 			InsecureSkipVerify: true,
 		},
 	},
@@ -294,10 +292,6 @@ func main() {
 		fmt.Println("No IPv4 interfaces/subnets found.")
 		return
 	}
-
-	// ------------------------------------------------------------
-	// STEP 1 — SELECT NETWORK
-	// ------------------------------------------------------------
 
 	fmt.Println(
 		subtitleStyle.Render(
@@ -380,10 +374,7 @@ func main() {
 		subnets[networkIndex],
 	}
 
-	// ------------------------------------------------------------
-	// STEP 2 — SELECT VLANs
-	// ------------------------------------------------------------
-
+	
 	vlanOptions := make(
 		[]huh.Option[int],
 		0,
@@ -442,15 +433,8 @@ func main() {
 		return
 	}
 
-	// ------------------------------------------------------------
-	// STEP 3 — SCAN
-	// ------------------------------------------------------------
-
 	results := runScanUI(selected)
 
-	// ------------------------------------------------------------
-	// STEP 4 — FINAL RESULT
-	// ------------------------------------------------------------
 
 	if len(results) == 0 {
 		fmt.Println()
@@ -552,8 +536,6 @@ func selectNetworks(
 		strings.ToLower(input),
 	)
 
-	// Empty input means the interface used by the
-	// operating system's default route.
 	if input == "" {
 		var selected []Subnet
 
@@ -627,7 +609,6 @@ func selectVLANs(
 
 	var vlans []int
 
-	// "all" means scan VLAN 0 through 255.
 	if input == "all" {
 		for vlan := 0; vlan <= 255; vlan++ {
 			vlans = append(vlans, vlan)
@@ -653,7 +634,6 @@ func selectVLANs(
 				)
 			}
 
-			// VLAN 0 is intentionally allowed.
 			if vlan < 0 || vlan > 4094 {
 				return nil, fmt.Errorf(
 					"VLAN must be between 0 and 4094",
@@ -671,7 +651,6 @@ func selectVLANs(
 
 	var selected []Subnet
 
-	// Use the selected physical interface.
 	interfaceName := ""
 
 	if len(networks) > 0 {
@@ -679,13 +658,6 @@ func selectVLANs(
 	}
 
 	for _, vlan := range vlans {
-
-		// This scanner maps VLAN ID -> 192.168.<VLAN>.0/24.
-		//
-		// VLAN 0 -> 192.168.0.0/24
-		// VLAN 1 -> 192.168.1.0/24
-		// VLAN 3 -> 192.168.3.0/24
-		// VLAN 4 -> 192.168.4.0/24
 
 		if vlan > 255 {
 			fmt.Printf(
@@ -902,28 +874,7 @@ func (m scanModel) Update(
 
 			return m, nil
 
-		// case "pgup":
-		// 	if !m.finished {
-		// 		break
-		// 	}
-
-		// 	m.viewport.LineUp(
-		// 		maxInt(1, m.viewport.Height()-2),
-		// 	)
-
-		// 	return m, nil
-
-		// case "pgdown":
-		// 	if !m.finished {
-		// 		break
-		// 	}
-
-		// 	m.viewport.LineDown(
-		// 		maxInt(1, m.viewport.Height()-2),
-		// 	)
-
-		// 	return m, nil
-
+	
 		case "enter":
 			if !m.finished ||
 				len(m.results) == 0 {
@@ -1370,10 +1321,6 @@ func scanHost(ip string) *Result {
 		IP: ip,
 	}
 
-	// ------------------------------------------------------------
-	// FAST TCP discovery
-	// ------------------------------------------------------------
-
 	for _, service := range tcpPorts {
 		if tcpProbe(ip, service.Port) {
 			result.Services = append(
@@ -1383,14 +1330,9 @@ func scanHost(ip string) *Result {
 		}
 	}
 
-	// Nothing open.
 	if len(result.Services) == 0 {
 		return nil
 	}
-
-	// ------------------------------------------------------------
-	// HTTP/HTTPS validation ONLY on ports that are actually open.
-	// ------------------------------------------------------------
 
 	for _, service := range result.Services {
 
@@ -1450,17 +1392,6 @@ func tcpProbe(ip string, port int) bool {
 	return true
 }
 
-// discoverSubnets finds IPv4 networks available on the machine.
-//
-// Linux VLAN interfaces normally look like:
-//
-//   eth0.1
-//   eth0.3
-//   eth0.4
-//
-// The suffix is interpreted as the VLAN ID.
-//
-// A normal interface without ".<id>" is treated as VLAN 1.
 func discoverSubnets() []Subnet {
 	interfaces, err := net.Interfaces()
 
@@ -1512,7 +1443,6 @@ func discoverSubnets() []Subnet {
 					Interface: iface.Name,
 					Network:   network,
 
-					// VLAN is selected manually by the user.
 					VLAN:      0,
 					VLANKnown: false,
 
@@ -1573,7 +1503,6 @@ func parseIPv4Network(addr net.Addr) (net.IP, *net.IPNet) {
 			return nil, nil
 		}
 
-		// /32 if no network information exists.
 		return ip, &net.IPNet{
 			IP:   ip,
 			Mask: net.CIDRMask(32, 32),
@@ -1759,12 +1688,10 @@ func probe(client *http.Client, url string) bool {
 	if err == nil {
 		defer resp.Body.Close()
 
-		// Any HTTP response means the port is speaking HTTP.
 		return true
 	}
 
-	// Some CCTV devices don't implement HEAD.
-	// Fall back to GET.
+
 	req, err = http.NewRequest(
 		http.MethodGet,
 		url,
@@ -1880,8 +1807,6 @@ func hostsInSubnet(network *net.IPNet) []string {
 
 	hostBits := bits - ones
 
-	// Don't accidentally scan enormous networks.
-	// /16 = 65,534 addresses.
 	if hostBits > 16 {
 		fmt.Printf(
 			"Skipping %s: subnet is larger than /16\n",
@@ -1893,7 +1818,6 @@ func hostsInSubnet(network *net.IPNet) []string {
 
 	total := 1 << hostBits
 
-	// Skip network address and broadcast.
 	start := ipToUint32(ip) + 1
 	end := ipToUint32(ip) + uint32(total) - 1
 
@@ -1932,6 +1856,4 @@ func uint32ToIP(value uint32) string {
 	)
 }
 
-// Keep the compiler aware that time is intentionally used
-// as part of the scanner configuration.
 var _ = time.Second
